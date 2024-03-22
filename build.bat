@@ -4,7 +4,7 @@ setlocal
 
 REM 设置项目名称和主入口文件路径
 set APP_NAME=SM4ZServer
-set MAIN_PKG=./zhuanfa.go
+set MAIN_PKG=./main.go
 
 REM Windows amd64 (64-bit)
 set GOOS=windows
