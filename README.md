@@ -11,6 +11,8 @@
 
    GoLand 或者其他 导入运行
 
+   打包运行 ./build就行了
+
 #### 使用说明
 
 SM4ZServer-windows-amd64  --port 18090 --sm4key 1809012345678910 --target 192.168.1.126:8080 --datakey data_key
