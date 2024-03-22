@@ -1,0 +1,9 @@
+SM4ZServer-windows-amd64  --port 18090 --sm4key 1809012345678910 --target 192.168.1.126:8080 --datakey data_key
+                                                
+--port      是当前转发服务的端口        port       不填默认=18090
+--sm4key 是当前加解密的SM4key     sm4key 不填默认 =1809012345678910 
+--target    是目标服务的地址              target    不填默认 =127.0.0.1:8080，只填端口 比如8080  默认转发到127.0.0.1:8080
+--datakey 是请求参数名称                 datakey  不填默认 =data  get  是?data=sm4(xx=xx&xx=xx)    post 是 {data: "sm4(xx=xx&xx=xx) "   }
+
+
+
