@@ -1,20 +1,27 @@
 # SM4-Golang-Proxy-Repeater
 
-[![Go Version](https://img.shields.io/badge/Go-1.22+-blue.svg)](https://golang.org)
+[![Go Version](https://img.shields.io/badge/Go-1.25.8-blue.svg)](https://golang.org)
 [![License](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 [![Build Status](https://img.shields.io/badge/Build-Passing-brightgreen.svg)]()
 
-一个基于Go语言开发的高性能SM4加密代理转发服务，支持双密钥加密、智能JSON解析、滑动窗口限流等功能。
+一个基于 Go 开发的轻量级 **国密 SM4 加解密反向代理**，专为 **无源码旧系统** 提供对外接口加解密能力：老系统端口不对外开放，前端通过本代理访问，传输层完成 SM4 加解密与必要的参数适配。
+
+## 🎯 适用场景
+
+- 老旧系统无源码或无法改造，需要对外接口支持 **传输加密**
+- 只允许前端改造：前端加密 → 代理解密 → 调老系统 → 响应加密 → 返回前端
+- 需要在 **不修改后端** 的前提下实现统一的 SM4 加解密、限流、请求追踪
 
 ## 🚀 特性
 
-- **🔐 双密钥SM4加密**：请求和响应使用不同的SM4密钥，提高安全性
-- **🧠 智能JSON解析**：自动识别并转换JSON格式的查询参数
-- **🚦 滑动窗口限流**：精确控制API访问频率，防止滥用
-- **⚡ 高性能**：基于Go语言开发，支持高并发处理
-- **🛡️ 安全可靠**：使用国密SM4算法，支持PKCS#5填充
-- **📊 实时监控**：提供限流统计和请求追踪功能
-- **🔧 灵活配置**：支持多种配置选项，易于部署和维护
+- **🔐 双密钥 SM4 加密**：请求 / 响应分别使用独立密钥，ECB + PKCS#5
+- **🧩 统一入参设计**：GET `?data=<hex>` / POST `{"data":"<hex>"}`，加密前明文统一 JSON
+- **🧠 智能参数展平**：解密后的 JSON 自动铺平为 query，透明转发老系统
+- **📦 文件上传/下载透传**：路径前缀命中或 `multipart/*` 请求自动跳过加解密，流式转发，支持大文件
+- **🧷 响应类型感知**：目标返回文件流/非文本响应，自动原样透传，避免二进制被加密损坏
+- **🚦 URL 级滑动窗口限流**：按路径独立计数，精细化防刷
+- **⚡ 高性能**：Go 原生 HTTP，连接池复用，支持高并发
+- **📊 实时监控**：`/_stats` 限流统计、`/_ping` 健康检查、`X-Request-ID` 追踪
 
 ## 📋 目录
 
@@ -64,7 +71,7 @@
 2. 解压并赋予执行权限
 3. 运行程序
 
-### 方式二：源码编译
+### 方式二：源码编译（单平台）
 
 ```bash
 # 克隆仓库
@@ -72,19 +79,37 @@ git clone https://github.com/your-repo/sm4-golang-proxy-repeater.git
 cd sm4-golang-proxy-repeater
 
 # 编译
-go build -o SM4ZServer main.go
+go build -ldflags="-s -w" -o SM4ZServer main.go
 
 # 运行
 ./SM4ZServer --port 18090 --target 127.0.0.1:8080
 ```
 
-### 方式三：Docker部署
+### 方式三：一键跨平台打包（Windows）
+
+项目根目录提供 `build.bat`，一次构建 **Windows amd64 / Windows 386 / Linux amd64** 三个平台：
+
+```bat
+build.bat
+```
+
+输出：
+
+| 平台 | 文件 | 体积（参考） |
+|------|------|--------------|
+| Windows 64 位 | `SM4ZServer-windows-amd64.exe` | ~6.3 MB |
+| Windows 32 位 | `SM4ZServer-windows-386.exe` | ~6.1 MB |
+| Linux 64 位 | `SM4ZServer-linux-amd64` | ~6.2 MB |
+
+> 已启用 `-ldflags "-s -w"` 去除调试符号，体积更小。
+
+### 方式四：Docker部署
 
 ```dockerfile
-FROM golang:1.22-alpine AS builder
+FROM golang:1.25-alpine AS builder
 WORKDIR /app
 COPY . .
-RUN go build -o SM4ZServer main.go
+RUN go build -ldflags="-s -w" -o SM4ZServer main.go
 
 FROM alpine:latest
 RUN apk --no-cache add ca-certificates
@@ -152,7 +177,31 @@ curl "http://localhost:18090/api/test?data=加密的{\"pageNum\":1,\"pageSize\":
 GET /api/test?pageNum=1&pageSize=10
 ```
 
-### 3. 限流控制
+### 3. 前端接入（axios）
+
+项目 `examples/axios-sm4.js` 提供开箱即用的 axios 封装（基于 `sm-crypto`），自动完成加密请求、解密响应、文件上传/下载透传等。
+
+```js
+import http from './examples/axios-sm4.js';
+
+// 业务层完全无感，像调普通接口一样
+const { list } = await http.get('/api/user/list', { params: { pageNum: 1, pageSize: 10 } });
+await http.post('/api/user/create', { name: '张三', age: 18 });
+
+// 文件上传：自动走透明转发，不加密
+const form = new FormData(); form.append('file', file);
+await http.post('/upload/avatar', form);
+```
+
+### 4. 文件上传 / 下载透传
+
+```bash
+# 路径命中 --skip-paths（默认 /upload,/download,/file,/static）→ 原样转发
+curl -F "file=@./avatar.png" http://localhost:18090/upload/avatar
+curl -o file.zip http://localhost:18090/download/123
+```
+
+### 5. 限流控制
 
 **正常响应：**
 ```http
@@ -225,14 +274,46 @@ GET /_stats
 
 ### 请求处理流程
 
+```
+客户端(加密)
+   │
+   ▼
+┌──────────────────────────┐
+│  限流检查 (URL 级滑动窗口) │
+└──────────┬───────────────┘
+           ▼
+   命中 skip-paths / multipart ?
+           │
+  ┌────────┴────────┐
+  │                 │
+ 是(透明转发)       否(加解密代理)
+  │                 │
+  │                 ▼
+  │          解密请求 (request-key)
+  │                 │
+  │                 ▼
+  │          GET→query / POST→JSON body
+  │                 │
+  ▼                 ▼
+ 目标服务器 ◄──────  转发到目标
+  │                 │
+  ▼                 ▼
+ 原样返回     ┌────────────────┐
+              │响应为文本/JSON?│
+              └───┬────────────┘
+                  ▼
+         是 → 整体加密(response-key) → {"data":"<hex>"}
+         否 → 原样透传（文件流等）
+```
+
 1. **接收请求**：代理服务器接收客户端加密请求
-2. **限流检查**：验证请求频率是否超过限制
-3. **解密数据**：使用request-key解密请求数据
-4. **智能解析**：自动识别JSON格式并转换为查询参数
-5. **转发请求**：将解密后的数据转发到目标服务器
-6. **接收响应**：获取目标服务器的原始响应
-7. **加密响应**：使用response-key加密响应数据
-8. **返回结果**：将加密后的响应返回给客户端
+2. **限流检查**：按 URL 路径滑动窗口判定
+3. **跳过判定**：路径前缀命中（`/upload`、`/download` 等）或 `multipart/*` → 透明转发
+4. **解密请求**：使用 request-key 解密
+5. **智能适配**：GET 将 JSON 展平为 query；POST 明文直接作 JSON body
+6. **转发请求**：调用老系统目标接口
+7. **响应判定**：非文本响应（文件流）透传；文本/JSON 响应整体加密
+8. **返回结果**：`{"data":"<hex>"}` 回给前端
 
 ### 数据格式
 

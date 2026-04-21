@@ -1,25 +1,40 @@
 @echo off
+chcp 65001 >nul
+setlocal enableextensions
 
-setlocal
+REM SM4ZServer cross-platform build script
+REM Outputs: Windows amd64 / Windows 386 / Linux amd64
 
-REM 设置项目名称和主入口文件路径
 set APP_NAME=SM4ZServer
 set MAIN_PKG=./main.go
+set LDFLAGS=-s -w
 
-REM Windows amd64 (64-bit)
+echo [1/3] Building Windows amd64 ...
 set GOOS=windows
 set GOARCH=amd64
-go build -ldflags="-s -w" -o "%APP_NAME%-windows-%GOARCH%.exe" %MAIN_PKG%
+go build -ldflags="%LDFLAGS%" -o "%APP_NAME%-windows-amd64.exe" %MAIN_PKG%
+if errorlevel 1 goto :error
 
-REM Windows 386 (32-bit)
+echo [2/3] Building Windows 386 ...
 set GOOS=windows
 set GOARCH=386
-go build -ldflags="-s -w" -o "%APP_NAME%-windows-%GOARCH%.exe" %MAIN_PKG%
+go build -ldflags="%LDFLAGS%" -o "%APP_NAME%-windows-386.exe" %MAIN_PKG%
+if errorlevel 1 goto :error
 
-REM Linux amd64 (64-bit), 注意在Windows上交叉编译Linux程序可能需要MinGW-w64环境
+echo [3/3] Building Linux amd64 ...
 set GOOS=linux
 set GOARCH=amd64
-go build -ldflags="-s -w" -o "%APP_NAME%-linux-%GOARCH%" %MAIN_PKG%
+go build -ldflags="%LDFLAGS%" -o "%APP_NAME%-linux-amd64" %MAIN_PKG%
+if errorlevel 1 goto :error
 
-echo 打包完成，生成的可执行文件位于当前目录：
-dir /b %APP_NAME%-*-*.exe %APP_NAME%-linux-%GOARCH%
+echo.
+echo Build finished. Generated binaries:
+dir /b "%APP_NAME%-windows-amd64.exe" "%APP_NAME%-windows-386.exe" "%APP_NAME%-linux-amd64"
+endlocal
+exit /b 0
+
+:error
+echo.
+echo [ERROR] Build failed, see logs above.
+endlocal
+exit /b 1
