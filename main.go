@@ -8,7 +8,6 @@ import (
 	"errors"
 	"flag"
 	"fmt"
-	"github.com/tjfoc/gmsm/sm4"
 	"io"
 	"log"
 	"net/http"
@@ -16,14 +15,20 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/tjfoc/gmsm/sm4"
 )
+
+// ============================================================================
+// 限流器（滑动窗口，按 URL 路径分别限流）
+// ============================================================================
 
 // RateLimiter 滑动窗口限流器
 type RateLimiter struct {
-	windowSize  time.Duration // 时间窗口大小
-	maxRequests int           // 最大请求数
-	requests    []time.Time   // 请求时间记录
-	mu          sync.RWMutex
+	windowSize  time.Duration
+	maxRequests int
+	requests    []time.Time
+	mu          sync.Mutex
 }
 
 // NewRateLimiter 创建新的限流器
@@ -31,11 +36,11 @@ func NewRateLimiter(windowSize time.Duration, maxRequests int) *RateLimiter {
 	return &RateLimiter{
 		windowSize:  windowSize,
 		maxRequests: maxRequests,
-		requests:    make([]time.Time, 0),
+		requests:    make([]time.Time, 0, maxRequests),
 	}
 }
 
-// Allow 检查是否允许请求
+// Allow 检查是否允许当前请求通过
 func (rl *RateLimiter) Allow() bool {
 	rl.mu.Lock()
 	defer rl.mu.Unlock()
@@ -43,52 +48,47 @@ func (rl *RateLimiter) Allow() bool {
 	now := time.Now()
 	windowStart := now.Add(-rl.windowSize)
 
-	// 清理过期的请求记录
-	validRequests := make([]time.Time, 0)
-	for _, reqTime := range rl.requests {
-		if reqTime.After(windowStart) {
-			validRequests = append(validRequests, reqTime)
+	// 清理过期请求记录
+	valid := rl.requests[:0]
+	for _, t := range rl.requests {
+		if t.After(windowStart) {
+			valid = append(valid, t)
 		}
 	}
-	rl.requests = validRequests
+	rl.requests = valid
 
-	// 检查是否超过限制
 	if len(rl.requests) >= rl.maxRequests {
 		return false
 	}
-
-	// 记录当前请求
 	rl.requests = append(rl.requests, now)
 	return true
 }
 
-// GetStats 获取限流统计信息
+// GetStats 获取当前窗口内的请求数与最大值
 func (rl *RateLimiter) GetStats() (int, int) {
-	rl.mu.RLock()
-	defer rl.mu.RUnlock()
+	rl.mu.Lock()
+	defer rl.mu.Unlock()
 
 	now := time.Now()
 	windowStart := now.Add(-rl.windowSize)
-
-	currentRequests := 0
-	for _, reqTime := range rl.requests {
-		if reqTime.After(windowStart) {
-			currentRequests++
+	current := 0
+	for _, t := range rl.requests {
+		if t.After(windowStart) {
+			current++
 		}
 	}
-
-	return currentRequests, rl.maxRequests
+	return current, rl.maxRequests
 }
 
-// URLRateLimiter URL路径限流管理器
+// URLRateLimiter 按 URL 路径分别限流的管理器
 type URLRateLimiter struct {
-	limiters    map[string]*RateLimiter // URL路径 -> 限流器映射
-	windowSize  time.Duration           // 时间窗口大小
-	maxRequests int                     // 最大请求数
-	mu          sync.RWMutex            // 读写锁
+	limiters    map[string]*RateLimiter
+	windowSize  time.Duration
+	maxRequests int
+	mu          sync.RWMutex
 }
 
-// NewURLRateLimiter 创建新的URL限流管理器
+// NewURLRateLimiter 创建 URL 级限流管理器
 func NewURLRateLimiter(windowSize time.Duration, maxRequests int) *URLRateLimiter {
 	return &URLRateLimiter{
 		limiters:    make(map[string]*RateLimiter),
@@ -97,72 +97,66 @@ func NewURLRateLimiter(windowSize time.Duration, maxRequests int) *URLRateLimite
 	}
 }
 
-// Allow 检查指定URL路径是否允许请求
-func (urlrl *URLRateLimiter) Allow(urlPath string) bool {
-	// 获取或创建URL路径对应的限流器
-	limiter := urlrl.getOrCreateLimiter(urlPath)
-	return limiter.Allow()
+// Allow 检查指定路径是否允许通过
+func (u *URLRateLimiter) Allow(path string) bool {
+	return u.getOrCreate(path).Allow()
 }
 
-// GetStats 获取指定URL路径的限流统计信息
-func (urlrl *URLRateLimiter) GetStats(urlPath string) (int, int) {
-	limiter := urlrl.getOrCreateLimiter(urlPath)
-	return limiter.GetStats()
+// GetStats 获取指定路径的限流统计
+func (u *URLRateLimiter) GetStats(path string) (int, int) {
+	return u.getOrCreate(path).GetStats()
 }
 
-// GetAllStats 获取所有URL路径的限流统计信息
-func (urlrl *URLRateLimiter) GetAllStats() map[string]map[string]interface{} {
-	urlrl.mu.RLock()
-	defer urlrl.mu.RUnlock()
+// GetAllStats 获取所有路径的限流快照
+func (u *URLRateLimiter) GetAllStats() map[string]map[string]interface{} {
+	u.mu.RLock()
+	defer u.mu.RUnlock()
 
-	stats := make(map[string]map[string]interface{})
-	for urlPath, limiter := range urlrl.limiters {
-		current, max := limiter.GetStats()
-		stats[urlPath] = map[string]interface{}{
-			"current_requests": current,
+	stats := make(map[string]map[string]interface{}, len(u.limiters))
+	for path, l := range u.limiters {
+		cur, max := l.GetStats()
+		stats[path] = map[string]interface{}{
+			"current_requests": cur,
 			"max_requests":     max,
-			"remaining":        max - current,
-			"window_size":      urlrl.windowSize.Seconds(),
+			"remaining":        max - cur,
+			"window_size":      u.windowSize.Seconds(),
 		}
 	}
 	return stats
 }
 
-// getOrCreateLimiter 获取或创建URL路径对应的限流器
-func (urlrl *URLRateLimiter) getOrCreateLimiter(urlPath string) *RateLimiter {
-	urlrl.mu.Lock()
-	defer urlrl.mu.Unlock()
-
-	// 如果限流器不存在，则创建新的
-	if limiter, exists := urlrl.limiters[urlPath]; exists {
-		return limiter
+// getOrCreate 获取或创建指定路径对应的限流器
+func (u *URLRateLimiter) getOrCreate(path string) *RateLimiter {
+	u.mu.RLock()
+	if l, ok := u.limiters[path]; ok {
+		u.mu.RUnlock()
+		return l
 	}
+	u.mu.RUnlock()
 
-	// 创建新的限流器
-	limiter := NewRateLimiter(urlrl.windowSize, urlrl.maxRequests)
-	urlrl.limiters[urlPath] = limiter
-	return limiter
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	if l, ok := u.limiters[path]; ok {
+		return l
+	}
+	l := NewRateLimiter(u.windowSize, u.maxRequests)
+	u.limiters[path] = l
+	return l
 }
 
-// cleanup 清理长时间未使用的限流器（可选的内存优化）
-func (urlrl *URLRateLimiter) cleanup() {
-	urlrl.mu.Lock()
-	defer urlrl.mu.Unlock()
+// ============================================================================
+// 代理核心
+// ============================================================================
 
-	// 这里可以添加清理逻辑，比如删除长时间未使用的限流器
-	// 为了简化，暂时不实现清理逻辑
-}
-
+// Proxy 代理服务结构体
 type Proxy struct {
-	requestBlock   cipher.Block // 用于解密请求的加密块
-	responseBlock  cipher.Block // 用于加密响应的加密块
-	requestKey     []byte       // 请求解密密钥
-	responseKey    []byte       // 响应加密密钥
-	address        string
-	dataKey        string
-	client         *http.Client
-	mu             sync.RWMutex
-	urlRateLimiter *URLRateLimiter // URL路径限流管理器
+	requestBlock   cipher.Block    // 请求解密 SM4 Cipher
+	responseBlock  cipher.Block    // 响应加密 SM4 Cipher
+	address        string          // 目标服务器地址（含 scheme）
+	dataKey        string          // 加密载荷的字段名
+	skipPrefixes   []string        // 跳过加解密的路径前缀
+	client         *http.Client    // 转发 HTTP 客户端
+	urlRateLimiter *URLRateLimiter // URL 级限流器
 }
 
 func main() {
@@ -174,21 +168,21 @@ func main() {
 		dataKey        string
 		timeout        int
 		rateLimit      string
+		skipPaths      string
 	)
 
-	// 定义标志和默认值
-	flag.StringVar(&port, "port", "18090", "代理服务器监听的端口")
-	flag.StringVar(&requestKeyStr, "request-key", "1809012345678910", "请求解密SM4密钥")
-	flag.StringVar(&responseKeyStr, "response-key", "1809012345678910", "响应加密SM4密钥")
+	flag.StringVar(&port, "port", "18090", "代理服务器监听端口")
+	flag.StringVar(&requestKeyStr, "request-key", "1809012345678910", "请求解密SM4密钥（16字节）")
+	flag.StringVar(&responseKeyStr, "response-key", "1809012345678910", "响应加密SM4密钥（16字节）")
 	flag.StringVar(&targetAddr, "target", "127.0.0.1:81", "目标服务器地址")
-	flag.StringVar(&dataKey, "data-key", "data", "数据键名")
+	flag.StringVar(&dataKey, "data-key", "data", "加密载荷字段名")
 	flag.IntVar(&timeout, "timeout", 30, "HTTP请求超时时间(秒)")
-	flag.StringVar(&rateLimit, "rate-limit", "60,5", "限流配置，格式：时间窗口秒数,最大请求数，如：60,10 表示60秒内最多10次请求")
+	flag.StringVar(&rateLimit, "rate-limit", "60,60", "限流配置，格式：窗口秒数,最大请求数，如 60,10")
+	flag.StringVar(&skipPaths, "skip-paths", "/upload,/download,/file,/static",
+		"跳过加解密的路径前缀，多个用逗号分隔；命中则透明转发（用于文件上传/下载）")
 
-	// 解析命令行参数
 	flag.Parse()
 
-	// 验证SM4密钥长度
 	if len(requestKeyStr) != 16 {
 		log.Fatal("请求解密密钥长度必须为16字节")
 	}
@@ -196,28 +190,21 @@ func main() {
 		log.Fatal("响应加密密钥长度必须为16字节")
 	}
 
-	// 校验和修正目标地址格式
 	targetAddr = normalizeTargetAddress(targetAddr)
-
-	// 校验URL合法性
 	u, err := url.Parse(targetAddr)
 	if err != nil {
 		log.Fatal("无效的目标地址:", err)
 	}
 
-	// 创建请求解密SM4加密块
 	requestBlock, err := sm4.NewCipher([]byte(requestKeyStr))
 	if err != nil {
 		log.Fatal("无效的请求解密密钥:", err)
 	}
-
-	// 创建响应加密SM4加密块
 	responseBlock, err := sm4.NewCipher([]byte(responseKeyStr))
 	if err != nil {
 		log.Fatal("无效的响应加密密钥:", err)
 	}
 
-	// 创建自定义HTTP客户端
 	client := &http.Client{
 		Timeout: time.Duration(timeout) * time.Second,
 		Transport: &http.Transport{
@@ -227,59 +214,32 @@ func main() {
 		},
 	}
 
-	// 解析限流配置
-	var urlRateLimiter *URLRateLimiter
-	if rateLimit != "" {
-		parts := strings.Split(rateLimit, ",")
-		if len(parts) != 2 {
-			log.Fatal("限流配置格式错误，应为：时间窗口秒数,最大请求数，如：60,10")
-		}
-
-		var windowSeconds, maxRequests int
-		_, err := fmt.Sscanf(parts[0], "%d", &windowSeconds)
-		if err != nil || windowSeconds <= 0 {
-			log.Fatal("时间窗口秒数必须是正整数")
-		}
-
-		_, err = fmt.Sscanf(parts[1], "%d", &maxRequests)
-		if err != nil || maxRequests <= 0 {
-			log.Fatal("最大请求数必须是正整数")
-		}
-
-		urlRateLimiter = NewURLRateLimiter(time.Duration(windowSeconds)*time.Second, maxRequests)
-		log.Printf("URL限流配置：每个路径%d秒内最多%d次请求", windowSeconds, maxRequests)
-	} else {
-		// 默认限流配置：60秒内60次请求
-		urlRateLimiter = NewURLRateLimiter(60*time.Second, 60)
-		log.Printf("使用默认URL限流配置：每个路径60秒内最多60次请求")
-	}
+	urlRateLimiter := buildRateLimiter(rateLimit)
 
 	proxy := &Proxy{
 		requestBlock:   requestBlock,
 		responseBlock:  responseBlock,
-		requestKey:     []byte(requestKeyStr),
-		responseKey:    []byte(responseKeyStr),
 		address:        targetAddr,
 		dataKey:        dataKey,
+		skipPrefixes:   parseSkipPaths(skipPaths),
 		client:         client,
 		urlRateLimiter: urlRateLimiter,
 	}
 
-	// 打印配置信息
 	log.Printf("监听端口: %s", port)
 	log.Printf("请求解密密钥: %s", requestKeyStr)
 	log.Printf("响应加密密钥: %s", responseKeyStr)
 	log.Printf("目标地址: %s", u.String())
 	log.Printf("数据键名: %s", dataKey)
 	log.Printf("超时时间: %d秒", timeout)
+	log.Printf("跳过加解密路径前缀: %v", proxy.skipPrefixes)
 
-	// 创建HTTP服务器
 	server := &http.Server{
 		Addr:         ":" + port,
 		Handler:      http.HandlerFunc(proxy.handleRequest),
-		ReadTimeout:  30 * time.Second,
-		WriteTimeout: 30 * time.Second,
-		IdleTimeout:  60 * time.Second,
+		ReadTimeout:  60 * time.Second,
+		WriteTimeout: 60 * time.Second,
+		IdleTimeout:  120 * time.Second,
 	}
 
 	log.Printf("代理服务器启动在端口 %s", port)
@@ -288,7 +248,44 @@ func main() {
 	}
 }
 
-// 标准化目标地址
+// buildRateLimiter 根据命令行参数构建 URL 级限流器
+func buildRateLimiter(rateLimit string) *URLRateLimiter {
+	if rateLimit == "" {
+		log.Printf("使用默认URL限流配置：每个路径60秒内最多60次请求")
+		return NewURLRateLimiter(60*time.Second, 60)
+	}
+	parts := strings.Split(rateLimit, ",")
+	if len(parts) != 2 {
+		log.Fatal("限流配置格式错误，应为：窗口秒数,最大请求数，如 60,10")
+	}
+	var windowSeconds, maxRequests int
+	if _, err := fmt.Sscanf(parts[0], "%d", &windowSeconds); err != nil || windowSeconds <= 0 {
+		log.Fatal("时间窗口秒数必须是正整数")
+	}
+	if _, err := fmt.Sscanf(parts[1], "%d", &maxRequests); err != nil || maxRequests <= 0 {
+		log.Fatal("最大请求数必须是正整数")
+	}
+	log.Printf("URL限流配置：每个路径%d秒内最多%d次请求", windowSeconds, maxRequests)
+	return NewURLRateLimiter(time.Duration(windowSeconds)*time.Second, maxRequests)
+}
+
+// parseSkipPaths 解析跳过加解密的路径前缀列表，去除空值与首尾空白
+func parseSkipPaths(raw string) []string {
+	if strings.TrimSpace(raw) == "" {
+		return nil
+	}
+	parts := strings.Split(raw, ",")
+	result := make([]string, 0, len(parts))
+	for _, p := range parts {
+		p = strings.TrimSpace(p)
+		if p != "" {
+			result = append(result, p)
+		}
+	}
+	return result
+}
+
+// normalizeTargetAddress 标准化目标地址：补全 scheme，补全本地地址
 func normalizeTargetAddress(targetAddr string) string {
 	if !strings.Contains(targetAddr, ":") && len(targetAddr) < 5 {
 		targetAddr = "127.0.0.1:" + targetAddr
@@ -299,18 +296,25 @@ func normalizeTargetAddress(targetAddr string) string {
 	return targetAddr
 }
 
+// ============================================================================
+// 请求入口分发
+// ============================================================================
+
+// handleRequest 代理入口：统计接口 / 透明转发 / 加解密代理分发
 func (p *Proxy) handleRequest(w http.ResponseWriter, r *http.Request) {
-	// 添加请求ID用于日志追踪
 	requestID := fmt.Sprintf("%d", time.Now().UnixNano())
 	log.Printf("[%s] 收到请求: %s %s", requestID, r.Method, r.URL.Path)
 
-	// 处理统计信息请求
 	if r.URL.Path == "/_stats" {
 		p.handleStats(w, r)
 		return
 	}
+	if r.URL.Path == "/_ping" {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"status":"ok"}`))
+		return
+	}
 
-	// 限流检查（基于URL路径）
 	if !p.urlRateLimiter.Allow(r.URL.Path) {
 		current, max := p.urlRateLimiter.GetStats(r.URL.Path)
 		log.Printf("[%s] 请求被限流，路径: %s, 当前窗口内请求数: %d/%d", requestID, r.URL.Path, current, max)
@@ -321,346 +325,420 @@ func (p *Proxy) handleRequest(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// 设置响应头
 	w.Header().Set("X-Request-ID", requestID)
 	w.Header().Set("X-Proxy-Server", "SM4-Proxy")
-
-	// 设置限流响应头
 	current, max := p.urlRateLimiter.GetStats(r.URL.Path)
 	w.Header().Set("X-RateLimit-Limit", fmt.Sprintf("%d", max))
 	w.Header().Set("X-RateLimit-Remaining", fmt.Sprintf("%d", max-current))
 
-	// 处理请求
-	var encryptedPayload []byte
-	var err error
+	// 命中跳过规则：透明转发（文件上传/下载等）
+	if p.shouldSkip(r) {
+		log.Printf("[%s] 命中跳过规则，透明转发: %s", requestID, r.URL.Path)
+		p.passthrough(w, r, requestID)
+		return
+	}
 
+	p.handleEncryptedRequest(w, r, requestID)
+}
+
+// shouldSkip 判断本次请求是否应跳过加解密
+// 规则：路径前缀命中 OR multipart 请求（文件上传）
+func (p *Proxy) shouldSkip(r *http.Request) bool {
+	path := r.URL.Path
+	for _, prefix := range p.skipPrefixes {
+		if strings.HasPrefix(path, prefix) {
+			return true
+		}
+	}
+	ct := r.Header.Get("Content-Type")
+	if strings.HasPrefix(strings.ToLower(ct), "multipart/") {
+		return true
+	}
+	return false
+}
+
+// ============================================================================
+// 透明转发（不加解密）
+// ============================================================================
+
+// passthrough 将请求原封不动转发至目标服务器，响应以流方式回传
+// 用途：文件上传、文件下载、二进制流、静态资源
+func (p *Proxy) passthrough(w http.ResponseWriter, r *http.Request, requestID string) {
+	targetURL := p.address + r.URL.Path
+	if r.URL.RawQuery != "" {
+		targetURL += "?" + r.URL.RawQuery
+	}
+
+	req, err := http.NewRequestWithContext(r.Context(), r.Method, targetURL, r.Body)
+	if err != nil {
+		log.Printf("[%s] 构造透传请求失败: %v", requestID, err)
+		http.Error(w, "构造透传请求失败", http.StatusInternalServerError)
+		return
+	}
+	copyRequestHeader(req, r)
+	if r.ContentLength > 0 {
+		req.ContentLength = r.ContentLength
+	}
+
+	log.Printf("[%s] 透明转发到: %s", requestID, req.URL.String())
+
+	resp, err := p.client.Do(req)
+	if err != nil {
+		log.Printf("[%s] 透传请求失败: %v", requestID, err)
+		http.Error(w, "转发请求失败", http.StatusBadGateway)
+		return
+	}
+	defer resp.Body.Close()
+
+	for k, vs := range resp.Header {
+		for _, v := range vs {
+			w.Header().Add(k, v)
+		}
+	}
+	w.WriteHeader(resp.StatusCode)
+	if _, err := io.Copy(w, resp.Body); err != nil {
+		log.Printf("[%s] 透传响应写回失败: %v", requestID, err)
+	}
+	log.Printf("[%s] 透传完成，状态码: %d", requestID, resp.StatusCode)
+}
+
+// ============================================================================
+// 加解密代理
+// ============================================================================
+
+// handleEncryptedRequest 处理需要加解密的普通接口请求
+// 前端约定：
+//   - GET/DELETE: URL query 携带 ?data=<sm4_hex>
+//   - POST/PUT/PATCH: body 为 {"data":"<sm4_hex>"}
+//
+// 加密明文：统一为 JSON 对象（业务参数）
+// 响应：目标返回的原始响应体（任意文本/JSON）整体加密后以 {"data":"<hex>"} 返回
+func (p *Proxy) handleEncryptedRequest(w http.ResponseWriter, r *http.Request, requestID string) {
 	switch r.Method {
-	case http.MethodGet, http.MethodDelete:
-		encryptedPayload, err = p.getQueryParamAsHex(r)
-	case http.MethodPost, http.MethodPut, http.MethodPatch:
-		encryptedPayload, err = p.readRequestBody(r)
+	case http.MethodGet, http.MethodDelete, http.MethodPost, http.MethodPut, http.MethodPatch:
 	default:
 		http.Error(w, "不支持的方法", http.StatusMethodNotAllowed)
 		return
 	}
 
+	encryptedPayload, err := p.extractEncryptedPayload(r)
 	if err != nil {
 		log.Printf("[%s] 解析请求失败: %v", requestID, err)
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
 
-	// 解密请求数据
 	plaintext, err := p.decrypt(encryptedPayload)
 	if err != nil {
 		log.Printf("[%s] 解密失败: %v", requestID, err)
-		http.Error(w, "解密失败", http.StatusInternalServerError)
+		http.Error(w, "解密失败", http.StatusBadRequest)
 		return
 	}
+	log.Printf("[%s] 解密后明文: %s", requestID, string(plaintext))
 
-	// 转发请求
 	resp, err := p.forwardRequest(r, plaintext, requestID)
 	if err != nil {
 		log.Printf("[%s] 转发请求失败: %v", requestID, err)
-		http.Error(w, "转发请求失败", http.StatusInternalServerError)
+		http.Error(w, "转发请求失败", http.StatusBadGateway)
 		return
 	}
 	defer resp.Body.Close()
 
-	// 读取响应
-	rawResponseBody, err := io.ReadAll(resp.Body)
+	// 响应端二次判断：若目标返回的不是文本/JSON（例如文件流），直接透传
+	if !isTextualResponse(resp.Header.Get("Content-Type")) {
+		log.Printf("[%s] 目标响应为非文本类型(%s)，直接透传",
+			requestID, resp.Header.Get("Content-Type"))
+		for k, vs := range resp.Header {
+			for _, v := range vs {
+				w.Header().Add(k, v)
+			}
+		}
+		w.WriteHeader(resp.StatusCode)
+		if _, err := io.Copy(w, resp.Body); err != nil {
+			log.Printf("[%s] 响应写回失败: %v", requestID, err)
+		}
+		return
+	}
+
+	rawBody, err := io.ReadAll(resp.Body)
 	if err != nil {
 		log.Printf("[%s] 读取响应失败: %v", requestID, err)
 		http.Error(w, "读取响应失败", http.StatusInternalServerError)
 		return
 	}
 
-	// 加密响应
-	encryptedResponseBody, err := p.encrypt(rawResponseBody)
+	encryptedBody, err := p.encrypt(rawBody)
 	if err != nil {
 		log.Printf("[%s] 加密响应失败: %v", requestID, err)
 		http.Error(w, "加密响应失败", http.StatusInternalServerError)
 		return
 	}
 
-	// 将加密后的响应包装在JSON对象中
-	encryptedHex := hex.EncodeToString(encryptedResponseBody)
-	responseData := map[string]string{
-		p.dataKey: encryptedHex,
-	}
-
-	responseJSON, err := json.Marshal(responseData)
+	respJSON, err := json.Marshal(map[string]string{
+		p.dataKey: hex.EncodeToString(encryptedBody),
+	})
 	if err != nil {
 		log.Printf("[%s] JSON序列化失败: %v", requestID, err)
 		http.Error(w, "JSON序列化失败", http.StatusInternalServerError)
 		return
 	}
 
-	// 复制响应头
-	for key, values := range resp.Header {
-		for _, value := range values {
-			w.Header().Add(key, value)
+	// 复制除 Content-Type / Content-Length 外的响应头
+	for k, vs := range resp.Header {
+		if strings.EqualFold(k, "Content-Type") || strings.EqualFold(k, "Content-Length") {
+			continue
+		}
+		for _, v := range vs {
+			w.Header().Add(k, v)
 		}
 	}
-
-	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	w.WriteHeader(resp.StatusCode)
-
-	if _, err := w.Write(responseJSON); err != nil {
+	if _, err := w.Write(respJSON); err != nil {
 		log.Printf("[%s] 写入响应失败: %v", requestID, err)
 	}
-
 	log.Printf("[%s] 请求处理完成，状态码: %d", requestID, resp.StatusCode)
 }
 
-func (p *Proxy) getQueryParamAsHex(r *http.Request) ([]byte, error) {
-	values := r.URL.Query()
-	val, ok := values[p.dataKey]
-	if !ok || len(val) == 0 {
-		return nil, fmt.Errorf("GET请求中缺少'%s'参数", p.dataKey)
+// extractEncryptedPayload 从请求中提取加密载荷（hex 字节）
+// 优先级：URL query 的 dataKey > body JSON 中的 dataKey 字段
+func (p *Proxy) extractEncryptedPayload(r *http.Request) ([]byte, error) {
+	if v := r.URL.Query().Get(p.dataKey); v != "" {
+		return decodeHex(v)
 	}
 
-	// 验证hex字符串格式
-	if len(val[0])%2 != 0 {
-		return nil, fmt.Errorf("无效的hex字符串长度")
+	if r.Body == nil {
+		return nil, fmt.Errorf("请求中缺少'%s'参数", p.dataKey)
 	}
-
-	return hex.DecodeString(val[0])
-}
-
-func (p *Proxy) readRequestBody(r *http.Request) ([]byte, error) {
 	body, err := io.ReadAll(r.Body)
 	if err != nil {
 		return nil, fmt.Errorf("读取请求体失败: %v", err)
 	}
-	defer r.Body.Close()
-
+	_ = r.Body.Close()
 	if len(body) == 0 {
-		return nil, fmt.Errorf("POST请求中缺少请求体")
+		return nil, fmt.Errorf("请求中缺少'%s'参数", p.dataKey)
 	}
 
-	var jsonData map[string]interface{}
-	if err := json.Unmarshal(body, &jsonData); err != nil {
+	var m map[string]interface{}
+	if err := json.Unmarshal(body, &m); err != nil {
 		return nil, fmt.Errorf("解析JSON失败: %v", err)
 	}
-
-	dataValue, ok := jsonData[p.dataKey]
+	v, ok := m[p.dataKey]
 	if !ok {
 		return nil, fmt.Errorf("JSON中缺少'%s'字段", p.dataKey)
 	}
-
-	dataStr, ok := dataValue.(string)
-	if !ok {
-		return nil, fmt.Errorf("'%s'字段必须是字符串类型", p.dataKey)
+	s, ok := v.(string)
+	if !ok || s == "" {
+		return nil, fmt.Errorf("'%s'字段必须为非空字符串", p.dataKey)
 	}
-
-	if dataStr == "" {
-		return nil, fmt.Errorf("'%s'字段不能为空", p.dataKey)
-	}
-
-	// 验证hex字符串格式
-	if len(dataStr)%2 != 0 {
-		return nil, fmt.Errorf("无效的hex字符串长度")
-	}
-
-	return hex.DecodeString(dataStr)
+	return decodeHex(s)
 }
 
-func (p *Proxy) forwardRequest(r *http.Request, plaintext []byte, requestID string) (*http.Response, error) {
-	// 创建新的请求
-	var req *http.Request
-	var err error
+// decodeHex 校验并解码 hex 字符串
+func decodeHex(s string) ([]byte, error) {
+	if len(s)%2 != 0 {
+		return nil, fmt.Errorf("无效的hex字符串长度")
+	}
+	return hex.DecodeString(s)
+}
 
-	if r.Method == http.MethodGet {
-		// 智能处理解密后的数据
-		queryParams, err := p.parseDecryptedData(plaintext)
+// forwardRequest 将解密后的明文组装并转发到目标服务器
+//   - GET/DELETE：明文视为 JSON 或 query 字符串，展平为 query 参数
+//   - POST/PUT/PATCH：明文作为 JSON body 原样转发
+func (p *Proxy) forwardRequest(r *http.Request, plaintext []byte, requestID string) (*http.Response, error) {
+	parsedURL, err := url.Parse(p.address + r.URL.Path)
+	if err != nil {
+		return nil, fmt.Errorf("解析目标URL失败: %v", err)
+	}
+
+	// 剔除原始 query 中的 dataKey，避免泄漏加密字段
+	origQuery := r.URL.Query()
+	origQuery.Del(p.dataKey)
+
+	var req *http.Request
+	switch r.Method {
+	case http.MethodGet, http.MethodDelete:
+		q, err := p.parseDecryptedData(plaintext)
 		if err != nil {
 			return nil, fmt.Errorf("解析解密数据失败: %v", err)
 		}
-
-		// 构建目标URL，但排除原始的dataKey参数
-		parsedURL, err := url.Parse(p.address + r.URL.Path)
-		if err != nil {
-			return nil, fmt.Errorf("解析目标URL失败: %v", err)
-		}
-
-		// 获取原始查询参数，但排除dataKey
-		originalQuery := r.URL.Query()
-		originalQuery.Del(p.dataKey) // 删除原始的dataKey参数
-
-		// 合并解密后的查询参数，也要排除dataKey
-		for key, values := range queryParams {
-			if key != p.dataKey { // 排除加密参数
-				originalQuery[key] = append(originalQuery[key], values...)
+		for key, vs := range q {
+			if key == p.dataKey {
+				continue
 			}
+			origQuery[key] = append(origQuery[key], vs...)
 		}
-
-		parsedURL.RawQuery = originalQuery.Encode()
-		targetURL := parsedURL.String()
-
-		req, err = http.NewRequestWithContext(r.Context(), r.Method, targetURL, nil)
-	} else {
-		// 对于其他方法，将解密后的数据作为请求体
-		// 构建目标URL，但排除原始的dataKey参数
-		parsedURL, err := url.Parse(p.address + r.URL.Path)
+		parsedURL.RawQuery = origQuery.Encode()
+		req, err = http.NewRequestWithContext(r.Context(), r.Method, parsedURL.String(), nil)
 		if err != nil {
-			return nil, fmt.Errorf("解析目标URL失败: %v", err)
+			return nil, fmt.Errorf("创建请求失败: %v", err)
 		}
-
-		// 获取原始查询参数，但排除dataKey
-		originalQuery := r.URL.Query()
-		originalQuery.Del(p.dataKey) // 删除原始的dataKey参数
-		parsedURL.RawQuery = originalQuery.Encode()
-		targetURL := parsedURL.String()
-
-		req, err = http.NewRequestWithContext(r.Context(), r.Method, targetURL, bytes.NewReader(plaintext))
-	}
-
-	if err != nil {
-		return nil, fmt.Errorf("创建请求失败: %v", err)
-	}
-
-	// 复制重要的请求头
-	for key, values := range r.Header {
-		if !strings.EqualFold(key, "Host") && !strings.EqualFold(key, "Content-Length") {
-			for _, value := range values {
-				req.Header.Add(key, value)
-			}
+	default:
+		parsedURL.RawQuery = origQuery.Encode()
+		req, err = http.NewRequestWithContext(r.Context(), r.Method, parsedURL.String(), bytes.NewReader(plaintext))
+		if err != nil {
+			return nil, fmt.Errorf("创建请求失败: %v", err)
 		}
+		req.Header.Set("Content-Type", "application/json; charset=utf-8")
+		req.ContentLength = int64(len(plaintext))
 	}
 
-	// 设置内容类型
-	if r.Method != http.MethodGet {
-		req.Header.Set("Content-Type", "application/json")
+	copyRequestHeader(req, r)
+	// 上面已显式设置过 Content-Type/Length，需在 copy 之后再次确认
+	if r.Method != http.MethodGet && r.Method != http.MethodDelete {
+		req.Header.Set("Content-Type", "application/json; charset=utf-8")
+		req.ContentLength = int64(len(plaintext))
 	}
 
 	log.Printf("[%s] 转发请求到: %s", requestID, req.URL.String())
-
-	// 发送请求
 	return p.client.Do(req)
 }
 
-// parseDecryptedData 智能解析解密后的数据
-// 支持两种格式：
-// 1. 标准查询参数格式: key1=value1&key2=value2
-// 2. JSON格式: {"key1":"value1","key2":"value2"}
+// parseDecryptedData 智能解析解密后的明文为 url.Values
+// 支持 JSON 对象 或 key1=v1&key2=v2 格式
 func (p *Proxy) parseDecryptedData(plaintext []byte) (url.Values, error) {
-	plaintextStr := strings.TrimSpace(string(plaintext))
-
-	// 尝试解析为JSON
-	if strings.HasPrefix(plaintextStr, "{") && strings.HasSuffix(plaintextStr, "}") {
-		var jsonData map[string]interface{}
-		if err := json.Unmarshal(plaintext, &jsonData); err == nil {
-			// JSON解析成功，转换为查询参数
-			queryParams := make(url.Values)
-			for key, value := range jsonData {
-				// 将各种类型的值转换为字符串
-				switch v := value.(type) {
-				case string:
-					queryParams.Set(key, v)
-				case float64:
-					queryParams.Set(key, fmt.Sprintf("%.0f", v))
-				case int:
-					queryParams.Set(key, fmt.Sprintf("%d", v))
-				case bool:
-					queryParams.Set(key, fmt.Sprintf("%t", v))
-				default:
-					queryParams.Set(key, fmt.Sprintf("%v", v))
-				}
+	s := strings.TrimSpace(string(plaintext))
+	if strings.HasPrefix(s, "{") && strings.HasSuffix(s, "}") {
+		var m map[string]interface{}
+		if err := json.Unmarshal([]byte(s), &m); err == nil {
+			q := make(url.Values, len(m))
+			for k, v := range m {
+				q.Set(k, stringifyValue(v))
 			}
-			log.Printf("JSON数据转换为查询参数: %v", queryParams)
-			return queryParams, nil
+			return q, nil
 		}
-		// JSON解析失败，继续尝试标准查询参数格式
 	}
-
-	// 尝试解析为标准查询参数格式
-	queryParams, err := url.ParseQuery(plaintextStr)
-	if err != nil {
-		return nil, fmt.Errorf("无法解析为查询参数或JSON格式: %v", err)
-	}
-
-	return queryParams, nil
+	return url.ParseQuery(s)
 }
 
-func (p *Proxy) encrypt(plaintext []byte) ([]byte, error) {
-	p.mu.RLock()
-	defer p.mu.RUnlock()
-
-	// 填充
-	paddedData := pkcs5Pad(plaintext, p.responseBlock.BlockSize())
-
-	ciphertext := make([]byte, len(paddedData))
-	for i := 0; i < len(paddedData); i += p.responseBlock.BlockSize() {
-		p.responseBlock.Encrypt(ciphertext[i:], paddedData[i:])
+// stringifyValue 将任意 JSON 值转为字符串（用于组装 query string）
+func stringifyValue(v interface{}) string {
+	switch x := v.(type) {
+	case nil:
+		return ""
+	case string:
+		return x
+	case float64:
+		// 整型判断
+		if x == float64(int64(x)) {
+			return fmt.Sprintf("%d", int64(x))
+		}
+		return fmt.Sprintf("%v", x)
+	case bool:
+		return fmt.Sprintf("%t", x)
+	default:
+		b, _ := json.Marshal(x)
+		return string(b)
 	}
+}
 
+// copyRequestHeader 复制原请求头到新请求，跳过与链路/长度相关的头
+func copyRequestHeader(dst *http.Request, src *http.Request) {
+	for k, vs := range src.Header {
+		if strings.EqualFold(k, "Host") ||
+			strings.EqualFold(k, "Content-Length") ||
+			strings.EqualFold(k, "Connection") {
+			continue
+		}
+		for _, v := range vs {
+			dst.Header.Add(k, v)
+		}
+	}
+}
+
+// isTextualResponse 判断响应 Content-Type 是否属于可加密的文本类型
+// application/json、text/*、application/xml、application/javascript 视为文本
+func isTextualResponse(contentType string) bool {
+	if contentType == "" {
+		return true
+	}
+	ct := strings.ToLower(contentType)
+	if strings.HasPrefix(ct, "text/") {
+		return true
+	}
+	textualSubstrings := []string{
+		"application/json",
+		"application/xml",
+		"application/javascript",
+		"application/x-www-form-urlencoded",
+		"+json",
+		"+xml",
+	}
+	for _, s := range textualSubstrings {
+		if strings.Contains(ct, s) {
+			return true
+		}
+	}
+	return false
+}
+
+// ============================================================================
+// SM4 加解密（ECB + PKCS#5）
+// ============================================================================
+
+// encrypt 使用响应密钥加密明文（ECB/PKCS#5）
+func (p *Proxy) encrypt(plaintext []byte) ([]byte, error) {
+	padded := pkcs5Pad(plaintext, p.responseBlock.BlockSize())
+	ciphertext := make([]byte, len(padded))
+	bs := p.responseBlock.BlockSize()
+	for i := 0; i < len(padded); i += bs {
+		p.responseBlock.Encrypt(ciphertext[i:], padded[i:])
+	}
 	return ciphertext, nil
 }
 
+// decrypt 使用请求密钥解密密文（ECB/PKCS#5）
 func (p *Proxy) decrypt(ciphertext []byte) ([]byte, error) {
-	p.mu.RLock()
-	defer p.mu.RUnlock()
-
-	if len(ciphertext)%p.requestBlock.BlockSize() != 0 {
+	bs := p.requestBlock.BlockSize()
+	if len(ciphertext)%bs != 0 {
 		return nil, errors.New("密文长度不是块大小的倍数")
 	}
-
 	plaintext := make([]byte, len(ciphertext))
-	for i := 0; i < len(ciphertext); i += p.requestBlock.BlockSize() {
+	for i := 0; i < len(ciphertext); i += bs {
 		p.requestBlock.Decrypt(plaintext[i:], ciphertext[i:])
 	}
-
-	// 去除填充
-	unpaddedData, err := pkcs5Unpad(plaintext)
+	unpadded, err := pkcs5Unpad(plaintext)
 	if err != nil {
 		return nil, fmt.Errorf("去除填充失败: %v", err)
 	}
-
-	return unpaddedData, nil
+	return unpadded, nil
 }
 
-// PKCS#5填充
+// pkcs5Pad PKCS#5/PKCS#7 填充
 func pkcs5Pad(src []byte, blockSize int) []byte {
 	padLen := blockSize - len(src)%blockSize
-	padText := bytes.Repeat([]byte{byte(padLen)}, padLen)
-	return append(src, padText...)
+	return append(src, bytes.Repeat([]byte{byte(padLen)}, padLen)...)
 }
 
-// PKCS#5去填充，增加错误检查
+// pkcs5Unpad 校验并移除 PKCS#5 填充
 func pkcs5Unpad(src []byte) ([]byte, error) {
 	if len(src) == 0 {
 		return nil, errors.New("输入数据为空")
 	}
-
 	padLen := int(src[len(src)-1])
-	if padLen > len(src) || padLen == 0 {
+	if padLen == 0 || padLen > len(src) {
 		return nil, errors.New("无效的填充长度")
 	}
-
-	// 验证填充
 	for i := len(src) - padLen; i < len(src); i++ {
 		if src[i] != byte(padLen) {
 			return nil, errors.New("填充验证失败")
 		}
 	}
-
 	return src[:len(src)-padLen], nil
 }
 
-// handleStats 处理统计信息请求
-func (p *Proxy) handleStats(w http.ResponseWriter, r *http.Request) {
-	// 获取所有URL路径的统计信息
-	allStats := p.urlRateLimiter.GetAllStats()
+// ============================================================================
+// 统计接口
+// ============================================================================
 
-	// 添加总体统计信息
-	totalStats := map[string]interface{}{
-		"url_stats":   allStats,
-		"total_urls":  len(allStats),
+// handleStats 返回所有 URL 路径的限流统计信息
+func (p *Proxy) handleStats(w http.ResponseWriter, r *http.Request) {
+	stats := map[string]interface{}{
+		"url_stats":   p.urlRateLimiter.GetAllStats(),
+		"total_urls":  len(p.urlRateLimiter.GetAllStats()),
 		"window_size": p.urlRateLimiter.windowSize.Seconds(),
 		"timestamp":   time.Now().Unix(),
 	}
-
 	w.Header().Set("Content-Type", "application/json")
-	json.NewEncoder(w).Encode(totalStats)
+	_ = json.NewEncoder(w).Encode(stats)
 }

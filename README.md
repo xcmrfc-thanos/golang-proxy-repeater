@@ -106,7 +106,8 @@ CMD ["./SM4ZServer", "--port", "18090", "--target", "127.0.0.1:8080"]
 | `--target`       | string | 127.0.0.1:8080 | 目标服务器地址 |
 | `--data-key`     | string | data | 数据键名 |
 | `--timeout`      | int | 30 | HTTP请求超时时间（秒） |
-| `--rate-limit`   | string | 60,5 | 限流配置（时间窗口秒数,最大请求数） |
+| `--rate-limit`   | string | 60,60 | 限流配置（时间窗口秒数,最大请求数） |
+| `--skip-paths`   | string | /upload,/download,/file,/static | 跳过加解密的路径前缀（文件上传/下载） |
 
 ### 环境变量
 
@@ -341,6 +342,45 @@ A: 访问 `/_stats` 端点获取实时统计信息，或查看日志输出。
 ## 🙏 致谢
 
 感谢所有为这个项目做出贡献的开发者！
+
+---
+
+## 📌 迭代记录
+
+### 2026-04-21 统一入参 / 文件透传 / 前端示例
+
+- 【本次功能】
+  - 升级 Go 版本声明到 `1.25.8`
+  - 重构请求处理流程，新增 **跳过加解密路径** 能力（`--skip-paths`），用于文件上传/下载透明转发
+  - 请求端自动识别 `multipart/form-data`，命中则走透传
+  - 响应端按 Content-Type 判断：非文本/非 JSON 响应（文件流）自动透传，避免把二进制内容加密造成乱码
+  - 统一 GET / POST 入参设计：
+    - GET/DELETE：`?data=<sm4_hex>`
+    - POST/PUT/PATCH：`{"data":"<sm4_hex>"}`
+    - 加密前明文统一为 JSON 字符串，解密后 GET 铺平为 query / POST 作为 JSON body
+  - 响应统一结构：`{"data":"<目标响应体整体加密后的hex>"}`
+  - 新增健康检查端点 `/_ping`
+  - 拆分/清理重复逻辑，修复 `err` 变量遮蔽隐患，`copyRequestHeader` 抽公共方法
+  - 新增前端 axios 统一封装示例：[examples/axios-sm4.js](examples/axios-sm4.js)
+
+- 【参考文件】
+  - `main.go`：整体重构
+  - `go.mod`：Go 版本声明
+  - `examples/axios-sm4.js`：前端 axios 拦截器封装
+  - `readme.md`：新增 `--skip-paths` 参数说明与本章节
+
+- 【差距总结】
+  - 已实现：文件上传下载跳过、GET/POST 统一入参、响应结构统一、axios 示例
+  - 未实现（按本次需求明确略过）：uniapp/ajax 的对应示例（前端可在 axios 示例基础上替换请求底层即可）
+  - 安全建议（后续可扩展）：SM4 当前为 ECB 模式，生产环境建议升级为 CBC/GCM 并引入 IV 与签名校验
+
+### 使用约定（前端接入）
+
+1. 业务参数打包成 JSON：`JSON.stringify({pageNum:1,pageSize:10})`
+2. 用 SM4/ECB/PKCS#5 加密，输出 hex
+3. GET：`GET /api/xxx?data=<hex>`；POST：`POST /api/xxx { "data":"<hex>" }`
+4. 响应 `{"data":"<hex>"}` → 解密 → `JSON.parse` 得到目标服务原始 JSON
+5. 文件上传/下载路径（默认 `/upload`、`/download`、`/file`、`/static`）自动透传
 
 ---
 
